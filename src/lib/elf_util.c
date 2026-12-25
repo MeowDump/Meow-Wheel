@@ -251,12 +251,22 @@ struct elf_img *elf_create(const char *elf, void *base) {
 
   if (img->header->e_shoff == 0 || img->header->e_shentsize == 0 || img->header->e_shnum == 0) {
     LOGW("Section header table missing or invalid in %s", img->elf);
+  } else if (img->header->e_shoff > img->size ||
+             (size_t)img->header->e_shentsize * img->header->e_shnum > img->size - img->header->e_shoff) {
+    LOGW("Section header table in %s extends past the end of the file; ignoring it", img->elf);
   } else {
     img->section_header = offsetOf_Shdr(img->header, img->header->e_shoff);
   }
 
   if (img->header->e_phoff == 0 || img->header->e_phentsize == 0 || img->header->e_phnum == 0) {
     LOGW("Program header table missing or invalid in %s", img->elf);
+  } else if (img->header->e_phoff > img->size ||
+             (size_t)img->header->e_phentsize * img->header->e_phnum > img->size - img->header->e_phoff) {
+    LOGE("Program header table in %s extends past the end of the file", img->elf);
+
+    elf_destroy(img);
+
+    return NULL;
   }
 
   ElfW(Shdr) *dynsym_shdr = NULL;
@@ -616,7 +626,8 @@ ElfW(Addr) GnuLookup(struct elf_img *restrict img, const char *name, uint32_t ha
   }
 
   char *strings = (char *)img->strtab_start;
-  uint32_t chain_val = img->gnu_chain_[sym_index - img->gnu_symndx_];
+
+  if (img->dynsym->sh_entsize == 0) return 0;
 
   ElfW(Word) dynsym_count = img->dynsym->sh_size / img->dynsym->sh_entsize;
   if (sym_index >= dynsym_count) {
@@ -624,6 +635,8 @@ ElfW(Addr) GnuLookup(struct elf_img *restrict img, const char *name, uint32_t ha
 
     return 0;
   }
+
+  uint32_t chain_val = img->gnu_chain_[sym_index - img->gnu_symndx_];
 
   ElfW(Sym) *sym = img->dynsym_start + sym_index;
 

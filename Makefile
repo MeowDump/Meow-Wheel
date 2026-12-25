@@ -88,7 +88,7 @@ compile_arch:
 	@mkdir -p $(CMD_PATH)/$(ARCH) > /dev/null
 
 	@$(CLANG) --target=$(TARGET_$(ARCH)) -fPIC -DIS_ZYGISK_LIB $(CFILES_ZYGISK) $(CFLAGS) -nostartfiles -shared -o $(ZYGISK_PATH)/$(ARCH)/libexample.so
-	@$(CLANG) --target=$(TARGET_$(ARCH)) -fPIC -DIS_CMD $(CFILES_CMD) $(CFLAGS) -Isrc/system_properties/include -DUTILS_NO_SSL -o $(CMD_PATH)/$(ARCH)/treat-wheel
+	@$(CLANG) --target=$(TARGET_$(ARCH)) -fPIC -DIS_CMD $(CFILES_CMD) $(CFLAGS) -Isrc/system_properties/include -o $(CMD_PATH)/$(ARCH)/treat-wheel
 
 	@$(STRIP) --strip-all $(ZYGISK_PATH)/$(ARCH)/libexample.so
 	@$(STRIP) --strip-all $(CMD_PATH)/$(ARCH)/treat-wheel
@@ -108,7 +108,7 @@ analyze:
 
 analyze_arch:
 	@$(CLANG) --target=$(TARGET_$(ARCH)) -DIS_ZYGISK_LIB $(CFILES_ZYGISK) $(CFLAGS) -Wno-unused-command-line-argument --analyze -Xanalyzer -analyzer-output=text
-	@$(CLANG) --target=$(TARGET_$(ARCH)) -DIS_CMD $(CFILES_CMD) $(CFLAGS) -Isrc/system_properties/include -DUTILS_NO_SSL -Wno-unused-command-line-argument --analyze -Xanalyzer -analyzer-output=text
+	@$(CLANG) --target=$(TARGET_$(ARCH)) -DIS_CMD $(CFILES_CMD) $(CFLAGS) -Isrc/system_properties/include -Wno-unused-command-line-argument --analyze -Xanalyzer -analyzer-output=text
 
 installModule: build
 	$(ADB_PUSH) build/MeowWheel.zip /data/local/tmp

@@ -131,6 +131,9 @@ struct maps *parse_maps(const char *filename) {
       while (line[path_offset] == ' ')
         path_offset++;
 
+      /* This branch runs in the cloned child; it must never return into the
+         caller's control flow, or the child would duplicate the parent's
+         execution from the point of the clone() call. */
       #define WRITE_AND_ASSURE(var)                                   \
         if (write_loop(write_fd, &var, sizeof(var)) != sizeof(var)) { \
           PLOGE("Write " #var);                                       \
@@ -140,7 +143,7 @@ struct maps *parse_maps(const char *filename) {
           close(write_fd);                                            \
           close(read_fd);                                             \
                                                                       \
-          return NULL;                                                \
+          _exit(1);                                                   \
         }
 
       uint8_t has_more_maps = 1;
@@ -175,7 +178,7 @@ struct maps *parse_maps(const char *filename) {
           close(write_fd);
           close(read_fd);
 
-          return NULL;
+          _exit(1);
         }
       }
 
@@ -366,6 +369,9 @@ struct mountsinfo *parse_mountinfo(const char *filename) {
               &optional_start, &optional_end, &type_start, &type_end,
               &source_start, &source_end, &fs_option_start, &fs_option_end);
 
+      /* This branch runs in the cloned child; it must never return into the
+         caller's control flow, or the child would duplicate the parent's
+         execution from the point of the clone() call. */
       #define WRITE_AND_ASSURE(var)                                 \
       if (write_loop(write_fd, &var, sizeof(var)) != sizeof(var)) { \
         PLOGE("write " #var);                                       \
@@ -375,7 +381,7 @@ struct mountsinfo *parse_mountinfo(const char *filename) {
         close(write_fd);                                            \
         close(read_fd);                                             \
                                                                     \
-        return NULL;                                                \
+        _exit(1);                                                   \
       }
 
       #define WRITE_STRING_AND_ASSURE(var, len)                                                  \
@@ -388,7 +394,7 @@ struct mountsinfo *parse_mountinfo(const char *filename) {
           close(write_fd);                                                                       \
           close(read_fd);                                                                        \
                                                                                                  \
-          return NULL;                                                                           \
+          _exit(1);                                                                               \
         }                                                                                        \
                                                                                                  \
         if (var ## _len != 0) {                                                                  \
@@ -400,7 +406,7 @@ struct mountsinfo *parse_mountinfo(const char *filename) {
             close(write_fd);                                                                     \
             close(read_fd);                                                                      \
                                                                                                  \
-            return NULL;                                                                         \
+            _exit(1);                                                                             \
           }                                                                                      \
         }
 
@@ -429,7 +435,7 @@ struct mountsinfo *parse_mountinfo(const char *filename) {
         close(write_fd);
         close(read_fd);
 
-        return NULL;
+        _exit(1);
       }
 
       WRITE_AND_ASSURE(id);
@@ -885,6 +891,12 @@ struct tw_mem_info tw_get_mem_info(void) {
     #error "Unsupported architecture"
   #endif
 
+  if (fd == -1) {
+    PLOGE("open module library");
+
+    return (struct tw_mem_info) { 0 };
+  }
+
   ElfW(Ehdr) ehdr;
   if (pread(fd, &ehdr, sizeof(ehdr), 0) != sizeof(ehdr)) {
     PLOGE("pread ehdr");
@@ -895,6 +907,14 @@ struct tw_mem_info tw_get_mem_info(void) {
   }
 
   ElfW(Phdr) *phdrs = malloc(ehdr.e_phentsize * ehdr.e_phnum);
+  if (!phdrs) {
+    PLOGE("Allocate memory for phdrs");
+
+    close(fd);
+
+    return (struct tw_mem_info) { 0 };
+  }
+
   if (pread(fd, phdrs, ehdr.e_phentsize * ehdr.e_phnum, ehdr.e_phoff) != ehdr.e_phentsize * ehdr.e_phnum) {
     PLOGE("pread phdrs");
 

@@ -63,7 +63,7 @@ extract() {
     unzip $opts "$zip" "${target}*" -d "$dir" >&2
     [[ -d "$target_path" ]] || abort_verify "$target directory doesn't exist"
   else
-    target_path="$dir/$(basename "$file")"
+    target_path="$dir/$(basename "$target")"
     unzip $opts "$zip" "$target" -d "$dir" >&2
     [[ -f "$target_path" || -d "$target_path" ]] || abort_verify "$target file doesn't exist"
   fi

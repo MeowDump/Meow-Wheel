@@ -36,6 +36,12 @@ uint32_t flags = 0;
 int cfd = -1;
 struct module_state g_state = { 0 };
 
+/*
+ * Root authorization and denylist membership are independent Magisk states.
+ * An explicitly root-granted process (and the root manager) must be exempt
+ * from every Meow Wheel denylist-dependent operation, regardless of whether
+ * logic inversion is enabled.
+ */
 static bool should_apply_denylist_behavior(uint32_t process_flags) {
   if (is_process_exempt_from_denylist(process_flags)) return false;
 
@@ -67,7 +73,7 @@ void preSpecialize(const char *process_name) {
 
   LOGI("Checking if module is set to be ignoring.");
 
-  if (read_loop(cfd, &g_state, sizeof(g_state)) == -1) {
+  if (read_loop(cfd, &g_state, sizeof(g_state)) != (ssize_t)sizeof(g_state)) {
     LOGI("Failed to read state, requested to dlclose Meow Wheel.");
 
     g_state.is_ignoring = true;
@@ -105,6 +111,7 @@ void preSpecialize(const char *process_name) {
     }
   }
 
+  /* Evaluate once so every denylist-dependent path uses the same decision. */
   const bool apply_denylist_behavior = should_apply_denylist_behavior(flags);
 
   if (apply_denylist_behavior) {
@@ -140,14 +147,18 @@ void preAppSpecialize(void *mod_data, struct AppSpecializeArgs *args) {
   preSpecialize(process);
   (*tw_env)->ReleaseStringUTFChars(tw_env, *args->nice_name, process);
 
-  enum daemon_operations op = DAEMON_CHECK_POINT;
-  write_loop(cfd, &op, sizeof(op));
+  /* cfd stays -1 when connectCompanion() failed in preSpecialize(); skip
+     reporting a checkpoint there instead of writing to an invalid fd. */
+  if (cfd >= 0) {
+    enum daemon_operations op = DAEMON_CHECK_POINT;
+    write_loop(cfd, &op, sizeof(op));
 
-  enum module_status status = MODULE_STATUS_MIDPERFORMING;
-  write_loop(cfd, &status, sizeof(status));
+    enum module_status status = MODULE_STATUS_MIDPERFORMING;
+    write_loop(cfd, &status, sizeof(status));
 
-  uint32_t pid = getpid();
-  write_loop(cfd, &pid, sizeof(pid));
+    uint32_t pid = getpid();
+    write_loop(cfd, &pid, sizeof(pid));
+  }
 }
 
 void preServerSpecialize(void *mod_data, struct ServerSpecializeArgs *args) {
@@ -208,6 +219,12 @@ static void tw_zygote_init_internal(void) {
     return;
   }
 
+  /*
+   * Meow Wheel is statically linked into ReZygisk's libzygisk.so. There is no
+   * separate treat_wheel Zygisk library to locate or unmap. ReZygisk owns the
+   * provider unload sequence and calls meow_wheel_before_provider_unmap()
+   * immediately before unloading libzygisk.so.
+   */
   LOGD("Meow Wheel initialized as part of the ReZygisk provider.");
 }
 
@@ -236,6 +253,8 @@ void zygisk_module_entry(struct api_table *table, JNIEnv *env) {
   if (!table->registerModule(table, &abi)) return;
 }
 
+/* ReZygisk's built-in loader uses this adapter instead of the standard
+ * Zygisk entry-point name. The host API has the same ABI layout. */
 struct meow_wheel_api;
 
 __attribute__((visibility("default")))
@@ -243,6 +262,7 @@ void meow_wheel_module_entry(struct meow_wheel_api *api, JNIEnv *env) {
   zygisk_module_entry((struct api_table *)api, env);
 }
 
+/* Called immediately before ReZygisk unmaps its provider library. */
 __attribute__((visibility("default")))
 void meow_wheel_before_provider_unmap(void) {
   if (!g_state.is_ignoring && should_apply_denylist_behavior(flags) &&
@@ -272,6 +292,9 @@ void meow_wheel_before_provider_unmap(void) {
 }
 
 static bool has_crashed = false;
+
+/* INFO: Mount-entry cache. The cached pointer belongs to a Zygote address space
+          and must be invalidated when that Zygote is restarted. */
 static char mnt_string[1024] = { 0 };
 static char *mnt_line = NULL;
 static uint8_t mnt_cache_state = MNT_CACHE_EMPTY;
@@ -283,6 +306,10 @@ static size_t rvx_mounts_size = 0;
 static bool has_rvx_checked = false;
 
 static size_t tw_rvx_modules_size = 0;
+
+/* The companion serves concurrent app launches on separate threads;
+   every access to the RVU state above must hold this lock. */
+static pthread_mutex_t rvx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* INFO: Checkpointing system */
 struct tw_process_state {
@@ -424,6 +451,9 @@ void zygisk_companion_entry(int module_fd) {
               closedir(fonts_dir);
               closedir(dir);
 
+              for (size_t j = 0; j < fonts_length; j++) {
+                close(fonts_fds[j]);
+              }
               free(fonts_fds);
 
               uint8_t ret_state = 0;
@@ -478,23 +508,21 @@ void zygisk_companion_entry(int module_fd) {
       LOGI("Finished sending fonts to be loaded.");
     } else if (op == DAEMON_CHECK_POINT) {
       enum module_status status;
-      if (read_loop(module_fd, &status, sizeof(status)) == -1) {
+      if (read_loop(module_fd, &status, sizeof(status)) != (ssize_t)sizeof(status)) {
         PLOGE("Read status");
 
         goto cleanup;
       }
 
       uint32_t ppid;
-      if (read_loop(module_fd, &ppid, sizeof(ppid)) == -1) {
+      if (read_loop(module_fd, &ppid, sizeof(ppid)) != (ssize_t)sizeof(ppid)) {
         PLOGE("Read ppid");
 
         goto cleanup;
       }
 
       if (has_crashed) {
-        LOGW("Meow Wheel has crashed, refusing to set new state.");
-
-        continue;
+        LOGW("Meow Wheel previously crashed; waiting for a clean run before resetting state.");
       }
 
       /* INFO: Check if timestamp was more than 3s for any existing ones */
@@ -518,32 +546,21 @@ void zygisk_companion_entry(int module_fd) {
       pthread_mutex_unlock(&process_states_lock);
 
       if (has_crashed) {
-        LOGE("Meow Wheel has crashed, setting proper state.");
-
-        pthread_mutex_lock(&process_states_lock);
-
-        if (process_states_size != 0) {
-          LOGD("Clearing all existing process states.");
-
-          free(process_states);
-          process_states = NULL;
-          process_states_size = 0;
-        }
-
-        pthread_mutex_unlock(&process_states_lock);
-
+        /*
+         * Do not stop tracking process checkpoints here: unlike the previous
+         * behavior, a crashed state must not be permanent. Keep bookkeeping
+         * running below so a subsequent process that completes its full
+         * INJECTED -> MIDPERFORMING -> HIDING lifecycle cleanly can clear
+         * has_crashed and let the status file reflect reality again.
+         */
         int ffd = open("/data/adb/treat_wheel/status", O_WRONLY | O_CREAT, 0644);
         if (ffd == -1) {
           PLOGE("Open status file");
+        } else {
+          write(ffd, "crashed\n", strlen("crashed\n"));
 
-          goto cleanup;
+          close(ffd);
         }
-
-        write(ffd, "crashed\n", strlen("crashed\n"));
-
-        close(ffd);
-
-        continue;
       }
 
       if (status == MODULE_STATUS_HIDING) {
@@ -564,6 +581,15 @@ void zygisk_companion_entry(int module_fd) {
         }
 
         if (found) {
+          /* A process that reached MIDPERFORMING before HIDING went through
+             the full lifecycle cleanly; use that as evidence the module has
+             recovered from a previously detected crashed state. */
+          if (has_crashed && found->performed_hiding) {
+            LOGI("Recovered from crashed state after process %d completed cleanly.", ppid);
+
+            has_crashed = false;
+          }
+
           memset(found, 0, sizeof(*found));
 
           for (size_t j = i; j < process_states_size - 1; j++) {
@@ -679,6 +705,7 @@ void zygisk_companion_entry(int module_fd) {
       }
 
       if (mnt_cache_state == MNT_CACHE_EMPTY) {
+        /* The first requester captures a pointer in its current Zygote. */
         uint8_t result = MNT_CACHE_EMPTY;
         if (read_loop(module_fd, &result, sizeof(result)) != (ssize_t)sizeof(result)) {
           PLOGE("Read mount cache result");
@@ -714,6 +741,7 @@ void zygisk_companion_entry(int module_fd) {
         continue;
       }
 
+      /* A ready cache is shared with subsequent forked app processes. */
       if (write_loop(module_fd, &mnt_line, sizeof(mnt_line)) != sizeof(mnt_line) ||
           write_loop(module_fd, mnt_string, sizeof(mnt_string)) != sizeof(mnt_string)) {
         PLOGE("Write cached mount entry");
@@ -724,14 +752,14 @@ void zygisk_companion_entry(int module_fd) {
       pthread_mutex_unlock(&mnt_cache_lock);
     } else if (op == DAEMON_GET_RVX_MOUNTS) {
       uint32_t ppid;
-      if (read_loop(module_fd, &ppid, sizeof(ppid)) == -1) {
+      if (read_loop(module_fd, &ppid, sizeof(ppid)) != (ssize_t)sizeof(ppid)) {
         PLOGE("Read ppid");
 
         goto cleanup;
       }
 
       size_t process_name_len;
-      if (read_loop(module_fd, &process_name_len, sizeof(process_name_len)) == -1) {
+      if (read_loop(module_fd, &process_name_len, sizeof(process_name_len)) != (ssize_t)sizeof(process_name_len)) {
         PLOGE("Read process_name_len");
 
         goto cleanup;
@@ -744,7 +772,7 @@ void zygisk_companion_entry(int module_fd) {
         goto cleanup;
       }
 
-      if (read_loop(module_fd, process_name, process_name_len) == -1) {
+      if (read_loop(module_fd, process_name, process_name_len) != (ssize_t)process_name_len) {
         PLOGE("Read process_name");
 
         free(process_name);
@@ -753,6 +781,11 @@ void zygisk_companion_entry(int module_fd) {
       }
 
       process_name[process_name_len] = '\0';
+
+      /* The state scanned/mutated below (rvx_mounts, rvx_mounts_size,
+         has_rvx_checked, tw_rvx_modules_size) is shared by every
+         concurrently connected app process; serialize access to it. */
+      pthread_mutex_lock(&rvx_lock);
 
       if (!has_rvx_checked) {
         LOGD("Getting ReVanced mounts for the first time.");
@@ -767,6 +800,7 @@ void zygisk_companion_entry(int module_fd) {
             uint8_t ret_state = 0;
             write_loop(module_fd, &ret_state, sizeof(ret_state));
 
+            pthread_mutex_unlock(&rvx_lock);
             goto cleanup;
           }
 
@@ -806,6 +840,7 @@ void zygisk_companion_entry(int module_fd) {
               uint8_t ret_state = 0;
               write_loop(module_fd, &ret_state, sizeof(ret_state));
 
+              pthread_mutex_unlock(&rvx_lock);
               goto cleanup;
             }
 
@@ -848,6 +883,7 @@ void zygisk_companion_entry(int module_fd) {
 
           has_rvx_checked = true;
 
+          pthread_mutex_unlock(&rvx_lock);
           continue;
         }
 
@@ -858,6 +894,9 @@ void zygisk_companion_entry(int module_fd) {
           uint8_t ret_state = 0;
           write_loop(module_fd, &ret_state, sizeof(ret_state));
 
+          free(process_name);
+
+          pthread_mutex_unlock(&rvx_lock);
           goto cleanup;
         }
 
@@ -876,6 +915,9 @@ void zygisk_companion_entry(int module_fd) {
             uint8_t ret_state = 0;
             write_loop(module_fd, &ret_state, sizeof(ret_state));
 
+            free(process_name);
+
+            pthread_mutex_unlock(&rvx_lock);
             goto cleanup;
           }
 
@@ -896,6 +938,9 @@ void zygisk_companion_entry(int module_fd) {
             uint8_t ret_state = 0;
             write_loop(module_fd, &ret_state, sizeof(ret_state));
 
+            free(process_name);
+
+            pthread_mutex_unlock(&rvx_lock);
             goto cleanup;
           }
 
@@ -956,7 +1001,8 @@ void zygisk_companion_entry(int module_fd) {
           PLOGE("Failed to fork");
 
           free(process_name);
-  
+
+          pthread_mutex_unlock(&rvx_lock);
           goto cleanup;
         }
 
@@ -1002,6 +1048,8 @@ void zygisk_companion_entry(int module_fd) {
         rvx_mounts = NULL;
         rvx_mounts_size = 0;
       }
+
+      pthread_mutex_unlock(&rvx_lock);
     } else if (op == DAEMON_GOODBYE) {
       LOGI("Received goodbye operation, exiting companion.");
 
@@ -1016,6 +1064,10 @@ void zygisk_companion_entry(int module_fd) {
 
 /*
  * MeowZygisk companion adapter.
+ *
+ * MeowZygisk calls this symbol when a companion connection is established.
+ * Keep the protocol implementation in zygisk_companion_entry() so both
+ * entry points share the same request handling.
  */
 __attribute__((visibility("default")))
 void meow_wheel_companion_entry(int module_fd) {

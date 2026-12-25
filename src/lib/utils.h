@@ -142,14 +142,6 @@ read_func_def(uint8_t);
 
 time_t mono_sec_now(void);
 
-#ifndef UTILS_NO_SSL
-  int verify_eddsa(unsigned char *to_verify, size_t to_verify_len, unsigned char *public_key, size_t public_key_len, unsigned char *signature, size_t signature_len);
-
-  int hash_file(char *file, unsigned char **to_verify, size_t *to_verify_size);
-
-  unsigned char *verify_rezygisk(char **files, size_t files_length, size_t *to_verify_size);
-#endif
-
 #ifdef IS_ZYGISK_LIB
   bool update_mnt_ns(enum mount_namespace_state mns_state);
 #endif

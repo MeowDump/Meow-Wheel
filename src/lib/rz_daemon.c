@@ -14,7 +14,7 @@
 #include "rz_daemon.h"
 
 int rezygiskd_connect(uint8_t retry) {
-  retry++;
+  uint8_t attempts = retry == 0 ? 1 : retry;
 
   int fd = socket(PF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd == -1) {
@@ -28,7 +28,7 @@ int rezygiskd_connect(uint8_t retry) {
     .sun_path = { 0 }
   };
 
-  /* 
+  /*
     INFO: Application must assume that sun_path can hold _POSIX_PATH_MAX characters.
 
     Sources:
@@ -37,10 +37,12 @@ int rezygiskd_connect(uint8_t retry) {
   strcpy(addr.sun_path, TMP_PATH "/" SOCKET_FILE_NAME);
   socklen_t socklen = sizeof(addr);
 
-  while (--retry) {
+  for (uint8_t attempt = 0; attempt < attempts; attempt++) {
     int ret = connect(fd, (struct sockaddr *)&addr, socklen);
     if (ret == 0) return fd;
-    if (retry) {
+
+    /* Only sleep when another attempt is actually going to follow. */
+    if (attempt + 1 < attempts) {
       PLOGE("Retrying to connect to MeowZygiskd, sleep 1s");
 
       sleep(1);
